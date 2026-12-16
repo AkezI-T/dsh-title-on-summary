@@ -237,6 +237,18 @@ export function apply(ctx, config = {}) {
     debug('status=success source=' + source)
     if (!Number.isSafeInteger(written?.eventSeq)) return
     latest.set(session, written.eventSeq)
+    // 只记录宿主实际接受的标题；提示失败不能影响自动标题的归属标记。
+    if (written.title && written.title !== before?.title) {
+      try {
+        session.append('dsh-title-on-summary/updated', {
+          previous: before?.title ?? '',
+          title: written.title,
+          source,
+        })
+      } catch {
+        debug('status=skipped reason=card-unavailable')
+      }
+    }
     try {
       await markers?.put(session.id, written.eventSeq)
     } catch {
