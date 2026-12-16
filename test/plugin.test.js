@@ -204,10 +204,10 @@ test('rename 抛错不影响会话，只记一条 warning', async () => {
   assert.doesNotThrow(() => emit({ id: 's1' }, { type: 'compaction/summary', data: { summary: SUMMARY } }))
   await tick()
   assert.equal(warnings.length, 1)
-  assert.match(warnings[0], /rename failed: session is not live/)
+  assert.equal(warnings[0], '[dsh-title-on-summary] rename failed')
 })
 
-test('get() 抛错也不影响改名', async () => {
+test('get() 读取失败时保留原标题', async () => {
   const calls = []
   const sessionTitle = {
     get() { throw new Error('not live') },
@@ -216,7 +216,7 @@ test('get() 抛错也不影响改名', async () => {
   const { emit } = boot({ sessionTitle })
   emit({ id: 's1' }, { type: 'compaction/summary', data: { summary: SUMMARY } })
   await tick()
-  assert.deepEqual(calls, [EXPECTED])
+  assert.deepEqual(calls, [])
 })
 
 test('服务缺失或形状不对时安静退出，不抛错', async () => {
@@ -282,16 +282,14 @@ test('语言锚点：compact-checkpoint 消息不算用户原文', async () => {
   assert.equal(llm.calls[0].messages[0].content.length, 1)
 })
 
-test('语言锚点：summary 是英文时本地兜底改用用户原文派生（中文）', async () => {
+test('语言锚点：英文摘要的本地候选不覆盖中文原标题', async () => {
   const sessionTitle = fakeTitleService()
   const llm = fakeLlm('模型标题', { reason: { kind: 'error' } })
   const { emit } = boot({ sessionTitle, llm, config: LLM_CONFIG })
   emit({ id: 's1' }, userMessage(USER_ZH))
   emit({ id: 's1' }, { type: 'compaction/summary', data: { summary: SUMMARY_EN } })
   await tick()
-  const title = sessionTitle.calls[0][1]
-  assert.match(title, /[\u3400-\u9fff]/)
-  assert.equal(/Primary Request|LanWeave|autonomous/.test(title), false)
+  assert.equal(sessionTitle.calls.length, 0)
 })
 
 test('语言锚点：会话销毁后不再沿用旧锚点', async () => {
@@ -303,6 +301,39 @@ test('语言锚点：会话销毁后不再沿用旧锚点', async () => {
   emit({ id: 's1' }, { type: 'compaction/summary', data: { summary: SUMMARY_EN } })
   await tick()
   assert.equal(llm.calls[0].messages[0].content.length, 1)
+})
+
+test('语言依据：用户中文消息轮出最近缓存后仍保持中文', async () => {
+  const sessionTitle = fakeTitleService()
+  const llm = fakeLlm('English Title')
+  const { emit } = boot({ sessionTitle, llm, config: LLM_CONFIG })
+  for (const text of [USER_ZH, 'OK', 'DSH MCP', 'https://example.com/title']) emit({ id: 's1' }, userMessage(text))
+  emit({ id: 's1' }, { type: 'compaction/summary', data: { summary: SUMMARY_EN } })
+  await tick()
+  assert.ok(llm.calls[0].system.includes('我想开发一个插件'))
+  assert.equal(sessionTitle.calls.length, 0)
+})
+
+test('英文用户：模型和本地派生均保留英文标题', async () => {
+  for (const titleSource of ['llm', 'local']) {
+    const sessionTitle = fakeTitleService()
+    const llm = fakeLlm('Session Title Plugin')
+    const { emit } = boot({ sessionTitle, llm, config: { ...LLM_CONFIG, titleSource } })
+    emit({ id: 's1' }, userMessage('Build a session title plugin'))
+    emit({ id: 's1' }, { type: 'compaction/summary', data: { summary: SUMMARY_EN } })
+    await tick()
+    assert.equal(sessionTitle.calls.length, 1)
+    assert.match(sessionTitle.calls[0][1], /[A-Za-z]/)
+  }
+})
+
+test('全局标题：本地派生取总体目标，最近确认语不替换主题', async () => {
+  const sessionTitle = fakeTitleService()
+  const { emit } = boot({ sessionTitle, config: { titleSource: 'local' } })
+  emit({ id: 's1' }, userMessage('继续'))
+  emit({ id: 's1' }, { type: 'compaction/summary', data: { summary: [{ type: 'text', text: '## 主要请求与意图\n会话标题插件开发与优化\n## 当前工作\n调整输入预算' }] } })
+  await tick()
+  assert.equal(sessionTitle.calls[0][1], '会话标题插件开发与优化')
 })
 
 test('最近用户消息：只带最后三条，且按时间顺序（最早一条被挤掉）', async () => {

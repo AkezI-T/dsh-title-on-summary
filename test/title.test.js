@@ -9,6 +9,8 @@ import {
   deriveTitle,
   firstQuotedSpan,
   isProseLine,
+  prioritizeSummary,
+  userLanguageHint,
   stripLabelPrefix,
   textBlocksToPlainText,
   truncateTitle,
@@ -101,7 +103,7 @@ test('deriveTitle：没有引文时去掉 "Original (plugin #1): " 这类前缀�
   assert.equal(deriveTitle([{ type: 'text', text: 'Original (plugin #1): 把总结触发的改名做出来' }]), '把总结触发的改名做出来')
 })
 
-test('deriveTitle：优先取 Current Work 小节，而不是开头的 Primary Request and Intent', () => {
+test('deriveTitle：全局目标优先于当前子任务', () => {
   const text = [
     '## Primary Request and Intent',
     '- Build LanWeave as an autonomous network operations system with real evidence.',
@@ -112,20 +114,20 @@ test('deriveTitle：优先取 Current Work 小节，而不是开头的 Primary R
     '## Next Step',
     '- Write the README.',
   ].join('\n')
-  // 32 字符上限：切在 "into" 后的空格
-  assert.equal(deriveTitle([{ type: 'text', text }]), 'Wiring the daycycle plugin into…')
+  assert.equal(deriveTitle([{ type: 'text', text }]), 'Build LanWeave as an autonomous…')
 })
 
-test('deriveTitle：没有 Current Work 时退到 Next Step，再没有才退回全文第一句', () => {
+test('deriveTitle：全局目标存在时优先，缺失时使用下一步', () => {
   const nextOnly = '## Primary Request and Intent\n- 最初的需求\n## Next Step\n- 补 README 并跑构建'
-  assert.equal(deriveTitle([{ type: 'text', text: nextOnly }]), '补 README 并跑构建')
+  assert.equal(deriveTitle([{ type: 'text', text: nextOnly }]), '最初的需求')
+  assert.equal(deriveTitle([{ type: 'text', text: '## Next Step\n- 补 README 并跑构建' }]), '补 README 并跑构建')
   const plain = '## Primary Request and Intent\n- 最初的需求\n## Critical Context\n- 某条决策'
   assert.equal(deriveTitle([{ type: 'text', text: plain }]), '最初的需求')
 })
 
-test('deriveTitle：中文小节名（当前工作）同样优先', () => {
+test('deriveTitle：中文总体目标同样优先', () => {
   const text = '## 主要请求与意图\n- 最早的需求\n## 当前工作\n- 正在把标题服务接进插件'
-  assert.equal(deriveTitle([{ type: 'text', text }]), '正在把标题服务接进插件')
+  assert.equal(deriveTitle([{ type: 'text', text }]), '最早的需求')
 })
 
 test('deriveTitle：Current Work 是 (none) 时不拿占位符当标题', () => {
@@ -141,4 +143,38 @@ test('firstQuotedSpan / stripLabelPrefix：边界', () => {
   assert.equal(firstQuotedSpan('“中文引号也要认”', 4), '中文引号也要认')
   assert.equal(firstQuotedSpan(null, 4), '')
   assert.equal(stripLabelPrefix('没有冒号'), '没有冒号')
+})
+
+test('全局摘要：保留短原文，长摘要识别总标题下的小节并跳过代码伪标题', () => {
+  const short = [{ type: 'text', text: '## Current Work\n当前工作内容' }]
+  assert.equal(prioritizeSummary(short, 1000), short[0].text)
+  const text = [
+    '# Session Summary', '## Primary Request and Intent', '目标主题 ' + '全局目标'.repeat(1000),
+    '### User Goal', '开发标题插件',
+    '## Problem Solving', '主要成果 ' + '成果'.repeat(1000),
+    '## Current Work', '当前进展 ' + '进展'.repeat(1000),
+    '## Next Step', '(none)',
+    '## Background', '```', '## Primary Request and Intent', '代码里的伪目标', '```', '背景正文',
+  ].join('\n')
+  const result = prioritizeSummary([{ type: 'text', text }], 1200)
+  for (const marker of ['目标主题', '主要成果', '当前进展', '## Background']) assert.ok(result.includes(marker))
+  assert.equal(result.includes('## Next Step'), false)
+  assert.ok(Buffer.byteLength(result) <= 1200)
+  assert.equal(deriveTitle([{ type: 'text', text: '## 当前工作\n局部步骤内容\n## 总体目标\n### 用户需求\n开发会话标题插件' }]), '开发会话标题插件')
+  for (const maxBytes of [0, 1, 2, 3, 20, 80, 201, 1200]) {
+    const bounded = prioritizeSummary([{ type: 'text', text }], maxBytes)
+    assert.ok(Buffer.byteLength(bounded) <= maxBytes)
+    assert.equal(bounded.includes('\uFFFD'), false)
+  }
+})
+
+test('语言依据：中文技术混排、英文长句和方向切换', () => {
+  const chinese = userLanguageHint('开发 DSH 标题插件')
+  assert.ok(chinese.includes('标题插件'))
+  for (const text of ['OK', 'DSH MCP', 'https://example.com/title', 'F:\\demo\\file.js', '`const value = true`']) {
+    assert.equal(userLanguageHint(text, chinese), chinese)
+  }
+  const english = userLanguageHint('Build a session title plugin', chinese)
+  assert.equal(english, 'Build a session title plugin')
+  assert.equal(userLanguageHint('继续', english), english)
 })

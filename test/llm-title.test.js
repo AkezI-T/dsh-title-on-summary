@@ -277,7 +277,7 @@ test('sessionId：给了就带上，没给不带这个字段', async () => {
   assert.equal('sessionId' in without.calls[0], false)
 })
 
-test('最近用户消息：summary 后追加一块，system 改按用户消息语言并强调当下焦点', async () => {
+test('最近用户消息：作为语言与补充依据，标题综合全局主题', async () => {
   const llm = fakeLlm([textDelta('标题'), stop])
   const title = await generateTitleWithLlm(llm, SUMMARY_EN, { ...route, recentUserMessages: ['我想开发一个插件，能随时启停 skill 和 MCP'] })
   assert.equal(title, '标题')
@@ -286,17 +286,18 @@ test('最近用户消息：summary 后追加一块，system 改按用户消息�
   assert.equal(options.messages[0].content.length, 2)
   assert.deepEqual(options.messages[0].content.map((block) => block.type), ['text', 'text'])
   assert.equal(options.messages[0].content[1].text.includes('我想开发一个插件'), true)
-  assert.equal(/same natural language as the user messages/.test(options.system), true)
+  assert.equal(/Follow the natural language of this user sample/.test(options.system), true)
   assert.equal(/Use the language of the summary\./.test(options.system), false)
-  assert.equal(/title the current focus/.test(options.system), true)
+  assert.equal(/overall theme of the entire/.test(options.system), true)
+  assert.equal(/overarching goal, major accomplishments, and current progress/.test(options.system), true)
 })
 
-test('最近用户消息：没有时保持旧行为（单块 + 跟随总结语言 + 不提焦点）', async () => {
+test('最近用户消息：没有语言依据时默认中文，英文摘要不决定语言', async () => {
   const llm = fakeLlm([textDelta('标题'), stop])
   await generateTitleWithLlm(llm, SUMMARY_EN, route)
   const options = llm.calls[0]
   assert.equal(options.messages[0].content.length, 1)
-  assert.equal(/Use the language of the summary/.test(options.system), true)
+  assert.equal(/Write the title in Simplified Chinese/.test(options.system), true)
   assert.equal(/current focus/.test(options.system), false)
 })
 
@@ -321,6 +322,39 @@ test('最近用户消息：最多带 3 条且按时间顺序，超长被截断',
     + content.reduce((sum, item) => sum + Buffer.byteLength(item.text, 'utf8'), 0)
   assert.equal(total <= LLM_TITLE_DEFAULTS.maxInputBytes, true)
   assert.equal(content[1].text.length < huge.length, true)
+})
+
+test('全局输入：长目标、成果和当前进展都进入同一次请求且满足预算', async () => {
+  const blocks = [{ type: 'text', text: [
+    '## Primary Request and Intent', 'GLOBAL: Build a session title plugin. ' + 'goal '.repeat(2000),
+    '## Problem Solving', 'ACHIEVED: Integrated summary events. ' + 'done '.repeat(2000),
+    '## Current Work', 'CURRENT: Fix the input budget. ' + 'now '.repeat(2000),
+    '## Key Technical Concepts', 'BACKGROUND: Cordis events. ' + 'context '.repeat(2000),
+  ].join('\n') }]
+  const llm = fakeLlm([textDelta('会话标题插件开发与优化'), stop])
+  await generateTitleWithLlm(llm, blocks, { ...route, recentUserMessages: ['继续'] })
+  const request = llm.calls[0]
+  const body = request.messages[0].content[0].text
+  for (const marker of ['GLOBAL:', 'ACHIEVED:', 'CURRENT:', 'BACKGROUND:']) assert.ok(body.includes(marker))
+  const bytes = Buffer.byteLength(request.system) + request.messages[0].content.reduce((sum, block) => sum + Buffer.byteLength(block.text), 0)
+  assert.ok(bytes <= LLM_TITLE_DEFAULTS.maxInputBytes)
+})
+
+test('语言：中文依据拒绝纯英文，默认中文允许技术名称，英文用户保持英文', async () => {
+  const english = fakeLlm([textDelta('Session Title Plugin'), stop])
+  assert.equal(await generateTitleWithLlm(english, SUMMARY_EN, route), null)
+  assert.equal(await generateTitleWithLlm(english, SUMMARY_EN, { ...route, recentUserMessages: ['优化标题插件'] }), null)
+  const mixed = fakeLlm([textDelta('DSH 会话标题插件优化'), stop])
+  assert.equal(await generateTitleWithLlm(mixed, SUMMARY_EN, route), 'DSH 会话标题插件优化')
+  const englishUser = { ...route, recentUserMessages: ['Build a session title plugin'] }
+  assert.equal(await generateTitleWithLlm(english, SUMMARY_EN, englishUser), 'Session Title Plugin')
+  assert.equal(await generateTitleWithLlm(mixed, SUMMARY_EN, englishUser), null)
+})
+
+test('语言依据：最近确认语和技术缩写不覆盖已缓存的用户语言', async () => {
+  const llm = fakeLlm([textDelta('会话标题插件优化'), stop])
+  await generateTitleWithLlm(llm, SUMMARY_EN, { ...route, languageHint: '开发会话标题插件', recentUserMessages: ['OK', 'DSH MCP', 'https://example.com/title'] })
+  assert.ok(llm.calls[0].system.includes('开发会话标题插件'))
 })
 
 test('最近用户消息：空串与非字符串被忽略，不会白占一块', async () => {

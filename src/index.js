@@ -1,30 +1,5 @@
-/**
- * dsh-title-on-summary —— 会话被总结时，顺手把它的名字更新成"现在在讲什么"。
- *
- * 触发点：`session/event` 里的 `compaction/summary`。它是"一次成功总结恰好一次"的唯一信号
- * （compaction/start → summary → 替换 user 消息 → end），且是 post-commit 的 fire-and-forget：
- * 监听器抛错只记 warning，不会影响会话本身。
- *
- * 标题来源两条路径，C 为主、A 兜底：
- * - **C（模型生成）**：把总结 + 最近几条用户消息喂给一次辅助 LLM 调用，标题像人写的，质量明显更好。
- * - **A（本地派生）**：从总结里找"描述当下"的那一节（Current Work 等）取第一句散文，
- *   没有这种小节才退回全文第一句；零调用、纯同步。
- * 之所以让 A 永远留在后面，是因为 C 多一次调用就多一份不确定性（没配 provider/model、超时、
- * 模型返回空）—— 任何失败都退化成"至少和以前一样"，而不是"这次总结干脆没改名"。
- *
- * 为什么用 rename 而不是 refresh：refresh 要花一次辅助 LLM 调用，而本机安装的标题 provider
- * 只把"会话第一条人类消息"喂给模型 —— 每次总结都 refresh 等于每次白烧一次调用、标题还几乎不变。
- * 总结文本本身就足够写一个好标题，所以这里直接用 rename 落盘。
- *
- * **标题语言跟随用户消息，不跟随总结**：宿主的压缩总结被 dsh-compaction-basic 强制写成英文，
- * 按"总结是什么语言就写什么语言"会把中文会话的标题变成英文。所以插件同时记下每个会话最近的
- * 三条真实用户消息，既作为语言依据，也告诉模型"现在在做什么"——总结覆盖整段会话，
- * 开头一节永远是"最初意图"，只看总结会得到与会话现状无关的标题。本地兜底在总结标题与
- * 用户语言不一致时也改用用户原文派生。压缩产生的 checkpoint 消息不是用户消息，必须排除。
- *
- * @module dsh-title-on-summary
- */
-import { deriveTitle, truncateTitle } from './title.js'
+/** 摘要完成后，依据全局主题和用户语言更新会话标题。 */
+import { deriveTitle, matchesTitleLanguage, truncateTitle, userLanguageHint } from './title.js'
 import { LLM_TITLE_DEFAULTS, generateTitleWithLlm } from './llm-title.js'
 
 /** 插件名（与 package.json 的 name 一致）。 */
@@ -32,24 +7,20 @@ export const name = 'dsh-title-on-summary'
 /** 没有必须在挂载前就位的服务：sessionTitle 与 llm 都用延迟注入拿，缺了也只是降级。 */
 export const inject = []
 
-/** 本地兜底默认值；LLM 那几项优先取 llm-title.js 的默认（默认值只该有一个出处）。 */
-const DEFAULTS = Object.freeze({
-  enabled: true,
-  maxLength: 32,
-  minLength: 4,
-  titleSource: 'llm',
-  llm: Object.freeze({
-    provider: null,
-    model: null,
-    maxInputBytes: 4096,
-    maxOutputTokens: 4096,
-    timeoutMs: 60000,
-    targetWords: 5,
-    targetCjkCharacters: 10,
-  }),
-})
-
-const TITLE_SOURCES = ['llm', 'local']
+const TITLE_MARKERS = {
+  name,
+  version: 1,
+  tables: {
+    revisions: {
+      valueSchema: {
+        parse(value) {
+          if (!Number.isSafeInteger(value) || value < 0) throw new TypeError('invalid title event sequence')
+          return value
+        },
+      },
+    },
+  },
+}
 
 /** 最多缓存多少个会话的最近用户消息；会话销毁时主动清理，这里只是兜底上限。 */
 const MAX_ANCHOR_SESSIONS = 64
@@ -82,11 +53,6 @@ function userTextOf(content) {
   return text.trim().slice(0, MAX_ANCHOR_CHARS)
 }
 
-/** 语言锚点只需要判断是不是 CJK，不追求精确分词。 */
-function hasCjk(text) {
-  return typeof text === 'string' && /[\u3400-\u9fff]/.test(text)
-}
-
 /**
  * 读配置。坏配置一律回落到默认值 —— 配置写错不该让插件挂载失败或悄悄改变行为。
  * @param config - cordis.patch.yml 里的 config。
@@ -94,16 +60,14 @@ function hasCjk(text) {
 function readSettings(config) {
   const source = config !== null && typeof config === 'object' ? config : {}
   const rawLlm = source.llm !== null && typeof source.llm === 'object' ? source.llm : {}
-  const llmDefaults = LLM_TITLE_DEFAULTS !== null && typeof LLM_TITLE_DEFAULTS === 'object' ? LLM_TITLE_DEFAULTS : {}
-  const llmNumber = (key) => finiteOr(rawLlm[key], finiteOr(llmDefaults[key], DEFAULTS.llm[key]))
+  const llmNumber = (key) => finiteOr(rawLlm[key], LLM_TITLE_DEFAULTS[key])
   return {
     enabled: source.enabled !== false,
-    maxLength: finiteOr(source.maxLength, DEFAULTS.maxLength),
-    minLength: finiteOr(source.minLength, DEFAULTS.minLength),
-    // 认不出来的取值按默认走：宁可多花一次调用，也不要因为一个错别字变成"永远本地"
-    titleSource: TITLE_SOURCES.includes(source.titleSource) ? source.titleSource : DEFAULTS.titleSource,
+    debug: source.debug === true,
+    maxLength: source.maxLength >= 1 && Number.isFinite(source.maxLength) ? Math.floor(source.maxLength) : 32,
+    minLength: finiteOr(source.minLength, 4),
+    titleSource: source.titleSource === 'local' ? 'local' : 'llm',
     llm: {
-      // provider/model 没配就是没配：llm-title.js 据此判断"能不能真的调"，缺了会返回 null（走 A）
       provider: stringOrNull(rawLlm.provider),
       model: stringOrNull(rawLlm.model),
       maxInputBytes: llmNumber('maxInputBytes'),
@@ -122,7 +86,7 @@ function readSettings(config) {
  * @param config.maxLength - 标题长度上限（默认 32 字符）。
  * @param config.minLength - 可接受的最短散文行（默认 4 字符）。
  * @param config.titleSource - 'llm'（默认，模型生成，失败落本地）或 'local'（只本地派生）。
- * @param config.llm - C 路径的参数：provider/model/maxInputBytes/maxOutputTokens/timeoutMs/targetWords/targetCjkCharacters。
+ * @param config.llm - 模型生成参数：provider/model/maxInputBytes/maxOutputTokens/timeoutMs/targetWords/targetCjkCharacters。
  */
 export function apply(ctx, config = {}) {
   const settings = readSettings(config)
@@ -145,10 +109,7 @@ export function apply(ctx, config = {}) {
 
   if (typeof ctx.on !== 'function') return
 
-  // 会话 id -> 最近几条真实用户消息。它们既是标题语言的依据，也是"现在在做什么"的依据：
-  // 总结覆盖整段会话、开头永远是"最初意图"，只有这几条消息能告诉模型当下焦点。
-  // 压缩产生的 checkpoint 消息 source.kind 是 'compact-checkpoint'，必须排除，
-  // 否则下一次总结会拿英文 checkpoint 当用户原文。
+  // 语言依据独立保留，最近消息轮换后仍能维持会话语言。
   const recentUserMessages = new Map()
 
   /** 记下一条真实用户消息；checkpoint / 工具通知一律跳过。 */
@@ -160,97 +121,126 @@ export function apply(ctx, config = {}) {
     if (source === null || source.kind !== 'user') return
     const text = userTextOf(data.content)
     if (text === '') return
-    const previous = recentUserMessages.get(session.id) ?? []
-    if (previous.length === 0 && recentUserMessages.size >= MAX_ANCHOR_SESSIONS) {
+    const previous = recentUserMessages.get(session.id) ?? { messages: [], languageHint: '' }
+    if (!recentUserMessages.has(session.id) && recentUserMessages.size >= MAX_ANCHOR_SESSIONS) {
       const oldest = recentUserMessages.keys().next()
       if (oldest.done !== true) recentUserMessages.delete(oldest.value)
     }
-    recentUserMessages.set(session.id, previous.concat(text).slice(-MAX_RECENT_MESSAGES))
+    recentUserMessages.set(session.id, {
+      messages: previous.messages.concat(text).slice(-MAX_RECENT_MESSAGES),
+      languageHint: userLanguageHint(text, previous.languageHint),
+    })
+  }
+
+  const pending = new Map()
+  const latest = new WeakMap()
+  const debug = (message) => {
+    if (settings.debug) ctx.logger?.info?.('[dsh-title-on-summary] ' + message)
+  }
+
+  // rename 和手动改名都写 user；只认本插件成功写入的那一版事件。
+  const storage = ctx.get?.('storageDomain')
+  const domain = storage?.open(TITLE_MARKERS).catch(() => {
+    ctx.logger?.warn?.('[dsh-title-on-summary] title marker storage unavailable')
+    return null
+  })
+  ctx.effect?.(() => async () => {
+    for (const request of pending.values()) request.abort()
+    pending.clear()
+    await (await domain)?.close()
+  })
+
+  function cancel(id) {
+    pending.get(id)?.abort()
+    pending.delete(id)
   }
 
   ctx.on('session/event', (session, event) => {
-    if (event === null || typeof event !== 'object') return
-    if (event.type === 'user/message') {
-      rememberUserMessage(session, event)
-      return
-    }
+    if (!session?.id || !event) return
+    if (event.type === 'user/message') return rememberUserMessage(session, event)
+    if (event.type === 'session/title') return cancel(session.id)
     if (event.type !== 'compaction/summary') return
-    // 在派发栈里就取最近消息：总结事件先于 checkpoint 替换消息发布，此刻拿到的仍是真实用户原文。
-    const recent = typeof session.id === 'string' && session.id !== ''
-      ? recentUserMessages.get(session.id) ?? null
-      : null
-    // 必须挪出派发栈：append 在发布观察者期间 entry.appending 为真，观察者里同步 append 会被判成重入
-    // （"session append cannot reenter while another append is being published"）而静默失败 —— 表现为
-    // 一次总结什么都没发生。微任务时该窗口已关闭，且 session 仍 live，rename 的存活校验照样通过。
-    queueMicrotask(() => {
-      void renameFromSummary(session, event, recent).catch(() => {})
+    cancel(session.id)
+    const request = new AbortController()
+    pending.set(session.id, request)
+    // 在 checkpoint 发布前截取真实消息；写入必须离开 append 的同步派发栈。
+    const recent = recentUserMessages.get(session.id)
+    queueMicrotask(async () => {
+      try {
+        await renameFromSummary(session, event.data?.summary, recent, request.signal)
+      } catch {
+        debug('status=skipped reason=unavailable')
+      } finally {
+        if (pending.get(session.id) === request) pending.delete(session.id)
+      }
     })
   })
 
   ctx.on('session/disposed', (session) => {
-    if (session !== null && typeof session === 'object' && typeof session.id === 'string') recentUserMessages.delete(session.id)
+    if (!session?.id) return
+    cancel(session.id)
+    recentUserMessages.delete(session.id)
+    latest.delete(session)
   })
 
-  /**
-   * 决定这次用哪个标题：C 优先，拿不到就落回 A。
-   * @param summary - compaction/summary 的 data.summary（ContentBlock[]）
-   * @param session - 当前会话。
-   * @param recent - 最近几条真实用户消息；没有就是 null。
-   * @returns 标题；两条路径都产不出时返回 null（调用方放弃改名，宁可不改也不写坏标题）
-   */
-  async function resolveTitle(summary, session, recent) {
-    const anchor = recent !== null && recent.length > 0 ? recent[recent.length - 1] : null
-    if (settings.titleSource === 'llm' && llmService !== null) {
-      try {
-        // sessionId 让这次辅助调用能挂到会话上（llm-title.js 认这个可选键）；拿不到就不传。
-        const llmOptions = { ...settings.llm }
-        if (typeof session.id === 'string' && session.id !== '') llmOptions.sessionId = session.id
-        // 总结固定是英文，且描述的是整段会话；语言和"当下焦点"都只能靠用户原文判断。
-        if (recent !== null && recent.length > 0) llmOptions.recentUserMessages = recent.slice()
-        const generated = await generateTitleWithLlm(llmService, summary, llmOptions)
-        if (typeof generated === 'string' && generated.trim() !== '') {
-          // 模型可能给出超长标题：两条路径共用同一个长度上限，截断规则也只该有一套。
-          return truncateTitle(generated.trim(), settings.maxLength)
-        }
-      } catch (error) {
-        // 接口约定 generateTitleWithLlm 内部不抛；这里只是最后一道兜底，任何失败都落回本地派生。
-      }
-    }
-    const derived = deriveTitle(summary, settings)
-    if (anchor === null) return derived
-    // 总结是英文时本地派生也会跟着英文；此时优先用用户原文派生一个同语言的标题。
-    if (derived !== null && hasCjk(derived) === hasCjk(anchor)) return derived
-    const fromAnchor = deriveTitle([{ type: 'text', text: anchor }], settings)
-    return fromAnchor !== null ? fromAnchor : derived
-  }
-
-  async function renameFromSummary(session, event, recent) {
+  async function renameFromSummary(session, summary, recent, signal) {
     const service = titleService
-    // 服务可能压根没注入成功（undefined/null），也可能不是我们期待的形状：一律安静退出。
-    if (service === null || typeof service !== 'object' || typeof service.rename !== 'function') return
-    if (session === null || typeof session !== 'object') return
-
-    const summary = event.data !== null && typeof event.data === 'object' ? event.data.summary : null
-    const title = await resolveTitle(summary, session, recent)
-    if (title === null) return
-
-    // 名字没变就别写：避免每次总结都多出一条无意义的标题事件。
-    try {
-      if (typeof service.get === 'function') {
-        const current = service.get(session)
-        if (current !== null && typeof current === 'object' && current.title === title) return
+    if (signal.aborted || typeof service?.rename !== 'function' || typeof service.get !== 'function') return
+    const markers = (await domain)?.table('revisions')
+    if (signal.aborted) return
+    const before = service.get(session)
+    if (before?.source?.kind === 'user') {
+      const owned = latest.get(session) ?? markers?.get(session.id)
+      if (owned === undefined || owned !== before.eventSeq) {
+        debug('status=skipped reason=protected')
+        return
       }
-    } catch (error) {
-      // 读不到当前标题不影响改名
     }
 
-    try {
-      await service.rename(session, title)
-    } catch (error) {
-      // 改名失败绝不能影响会话：只留一条 warning。
-      if (ctx.logger !== null && typeof ctx.logger === 'object' && typeof ctx.logger.warn === 'function') {
-        ctx.logger.warn('[dsh-title-on-summary] rename failed: ' + String(error && error.message ? error.message : error))
+    const languageHint = recent?.languageHint ?? ''
+    let title = null
+    let source = 'local'
+    if (settings.titleSource === 'llm' && llmService) {
+      const generated = await generateTitleWithLlm(llmService, summary, {
+        ...settings.llm,
+        sessionId: session.id,
+        currentTitle: before?.title,
+        recentUserMessages: recent?.messages,
+        languageHint,
+        signal,
+        debug,
+      })
+      if (signal.aborted) return
+      const candidate = truncateTitle(generated, settings.maxLength)
+      if (matchesTitleLanguage(candidate, languageHint)) {
+        title = candidate
+        source = 'llm'
       }
+    }
+    title ??= deriveTitle(summary, { ...settings, languageHint })
+    if (!title) return debug('status=skipped reason=no-candidate')
+
+    const current = service.get(session)
+    if (signal.aborted || service !== titleService || current?.eventSeq !== before?.eventSeq || current?.title !== before?.title) {
+      return debug('status=skipped reason=stale')
+    }
+    if (title === current?.title) return debug('status=skipped reason=unchanged')
+    // rename 同步发布 session/title，发起写入前即结束本次请求。
+    pending.delete(session.id)
+    let written
+    try {
+      written = service.rename(session, title)
+    } catch {
+      ctx.logger?.warn?.('[dsh-title-on-summary] rename failed')
+      return
+    }
+    debug('status=success source=' + source)
+    if (!Number.isSafeInteger(written?.eventSeq)) return
+    latest.set(session, written.eventSeq)
+    try {
+      await markers?.put(session.id, written.eventSeq)
+    } catch {
+      ctx.logger?.warn?.('[dsh-title-on-summary] title marker not saved')
     }
   }
 }

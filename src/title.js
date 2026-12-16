@@ -11,6 +11,8 @@
  * @module title
  */
 
+import { Buffer } from 'node:buffer'
+
 /** 取出 ContentBlock[] 里的文本；summary 是块数组而不是字符串。 */
 export function textBlocksToPlainText(blocks) {
   if (!Array.isArray(blocks)) return ''
@@ -108,21 +110,23 @@ export function truncateTitle(value, maxLength) {
   // 断点太靠前（不到一半）就宁可硬截，免得标题只剩几个字
   // 两个分支都要把 '…' 算进 maxLength：head 已经是 slice(0, maxLength)，再拼省略号就超一个字符。
   if (boundary >= Math.floor(maxLength / 2)) return head.slice(0, boundary).trimEnd() + '…'
-  return head.slice(0, maxLength - 1).trimEnd() + '…'
+  const end = maxLength - 1
+  return head.slice(0, /[\uD800-\uDBFF]/.test(head[end - 1]) ? end - 1 : end).trimEnd() + '…'
 }
 
-/**
- * 官方压缩总结里"描述当下"的小节名，按优先级排列。
- *
- * 宿主（dsh-compaction-basic）固定按八节输出总结，开头永远是 Primary Request and Intent ——
- * 那一节写的是会话**最初**的意图，用来当标题会得到"会话开头在聊什么"，与会话现状无关。
- * 真正回答"现在在做什么"的是 Current Work，其次是 Next Step / Pending Jobs。
- */
+/** 全局目标与主要成果先于具体工作阶段。 */
+const GLOBAL_SECTION_PATTERNS = [
+  /^(?:primary request and intent|主要请求与意图|总体目标|会话目标)$/i,
+  /^(?:progress|completed work|problem solving|主要成果|已完成|问题解决)$/i,
+]
+
 const CURRENT_SECTION_PATTERNS = [
   /^(?:current work|当前工作|当前进度|进行中)$/i,
   /^(?:next step|下一步)$/i,
   /^(?:pending jobs|待办(?:任务)?)$/i,
 ]
+
+const SECTION_PATTERNS = [...GLOBAL_SECTION_PATTERNS, ...CURRENT_SECTION_PATTERNS]
 
 /** 读一行 markdown 小标题；不是小标题返回 null。 */
 function sectionHeading(raw) {
@@ -131,48 +135,121 @@ function sectionHeading(raw) {
   return match === null ? null : cleanLine(match[1])
 }
 
-/** 模型输入先保留描述当前工作的有效小节，其余内容按原顺序补足背景。 */
-export function prioritizeSummary(blocks) {
-  const lines = textBlocksToPlainText(blocks).split(/\r?\n/)
+/** 按 UTF-8 字节截断，保留完整码点。 */
+export function truncateUtf8(text, maxBytes) {
+  if (typeof text !== 'string' || !Number.isFinite(maxBytes) || maxBytes <= 0) return ''
+  let used = 0
+  let end = 0
+  for (const character of text) {
+    const point = character.codePointAt(0)
+    const size = point <= 0x7f ? 1 : point <= 0x7ff ? 2 : point <= 0xffff ? 3 : 4
+    if (used + size > maxBytes) break
+    used += size
+    end += character.length
+  }
+  return text.slice(0, end)
+}
+
+export function isAcknowledgement(text) {
+  return /^(?:继续|好的?|可以|确认|确定|收到|明白|谢谢|ok(?:ay)?|yes|thanks|continue|go ahead)[。.!！\s]*$/i.test(text.trim())
+}
+
+/** 去掉技术片段后保留用户自然语言依据；短英文确认语不改变已有依据。 */
+export function userLanguageHint(text, previous = '') {
+  if (typeof text !== 'string') return previous
+  if (previous && isAcknowledgement(text)) return previous
+  const prose = text.replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`]*`|(?:https?:\/\/|[A-Za-z]:[\\/])\S+/g, ' ')
+    .replace(/\b[A-Z][A-Z0-9_-]*\b/g, ' ').trim()
+  if (/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(prose)) return prose
+  if ((prose.match(/\p{L}{2,}/gu) ?? []).length >= 3) return prose
+  return previous
+}
+
+/** 只校验可可靠区分的中文、日文、韩文和拉丁字母，其他语言交由模型遵循。 */
+export function matchesTitleLanguage(title, hint) {
+  if (typeof title !== 'string' || title.trim() === '') return false
+  if (/[\u3040-\u30ff]/.test(hint)) return /[\u3040-\u30ff\u3400-\u9fff]/.test(title)
+  if (/[\uac00-\ud7af]/.test(hint)) return /[\uac00-\ud7af]/.test(title)
+  if (/[\u3400-\u9fff]/.test(hint) || !hint) return /[\u3400-\u9fff]/.test(title)
+  if (/[A-Za-z]/.test(hint)) return /[A-Za-z]/.test(title) && !/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(title)
+  return true
+}
+
+function titleCandidate(raw, minLength) {
+  const line = cleanLine(raw)
+  if (line.length < minLength || !isProseLine(line)) return null
+  const quoted = firstQuotedSpan(line, minLength)
+  const candidate = quoted === '' ? stripLabelPrefix(line) : quoted
+  return candidate.length >= minLength ? candidate : null
+}
+
+/** 分配预算只需确认小节有正文，不必选出最佳标题。 */
+function hasSectionProse(lines, start, end) {
+  let inFence = false
+  for (let index = start; index < end; index += 1) {
+    const raw = lines[index]
+    if (/^\s*```/.test(raw)) { inFence = !inFence; continue }
+    if (!inFence && titleCandidate(raw, 1) !== null) return true
+  }
+  return false
+}
+
+/** 全文能容纳时保留原文；超预算时为目标、成果、进展和背景分别保留空间。 */
+export function prioritizeSummary(blocks, maxBytes) {
+  if (maxBytes !== undefined && (!Number.isFinite(maxBytes) || maxBytes <= 0)) return ''
+  const text = textBlocksToPlainText(blocks)
+  if (maxBytes === undefined || Buffer.byteLength(text) <= maxBytes) return text
+  const lines = text.split(/\r?\n/)
   const headings = []
   let inFence = false
   for (let index = 0; index < lines.length; index += 1) {
-    if (/^\s*```/.test(lines[index])) {
-      inFence = !inFence
-      continue
-    }
+    if (/^\s*```/.test(lines[index])) { inFence = !inFence; continue }
     if (inFence) continue
     const heading = sectionHeading(lines[index])
-    if (heading !== null) {
-      headings.push({ index, heading, level: lines[index].match(/^#+/)[0].length })
-    }
+    if (heading !== null) headings.push({ index, heading, level: lines[index].match(/^#+/)[0].length })
   }
-
-  const selected = new Set()
-  const preferred = []
-  for (const pattern of CURRENT_SECTION_PATTERNS) {
-    for (let position = 0; position < headings.length; position += 1) {
-      const current = headings[position]
-      if (!pattern.test(current.heading) || selected.has(current.index)) continue
-      const following = headings.slice(position + 1).find((item) => item.level <= current.level)
-      const end = following === undefined ? lines.length : following.index
-      const section = lines.slice(current.index, end).join('\n')
-      // 空小节和占位行不能挤占主题预算；沿用本地派生的正文判定。
-      if (deriveTitle([{ type: 'text', text: section }], { minLength: 1 }) === null) continue
-      preferred.push(section)
-      for (let index = current.index; index < end; index += 1) selected.add(index)
-    }
+  const recognized = headings.filter((item) => SECTION_PATTERNS.some((pattern) => pattern.test(item.heading)))
+  const level = Math.min(...(recognized.length > 0 ? recognized : headings).map((item) => item.level))
+  const roots = headings.filter((item) => item.level === level)
+  if (roots.length === 0) return truncateUtf8(text, maxBytes)
+  const groups = [[], [], [], []]
+  if (roots[0].index > 0) groups[3].push(lines.slice(0, roots[0].index).join('\n'))
+  for (let index = 0; index < roots.length; index += 1) {
+    const current = roots[index]
+    const end = roots[index + 1]?.index ?? lines.length
+    if (!hasSectionProse(lines, current.index + 1, end)) continue
+    const section = lines.slice(current.index, end).join('\n')
+    const group = GLOBAL_SECTION_PATTERNS[0].test(current.heading) ? 0
+      : GLOBAL_SECTION_PATTERNS[1].test(current.heading) ? 1
+      : CURRENT_SECTION_PATTERNS.some((pattern) => pattern.test(current.heading)) ? 2 : 3
+    groups[group].push(section)
   }
-  if (preferred.length === 0) return lines.join('\n')
-  const remaining = lines.filter((line, index) => !selected.has(index)).join('\n')
-  return preferred.concat(remaining).join('\n')
+  const weights = [4, 3, 2, 1]
+  const parts = groups.map((group, index) => {
+    const text = group.join('\n')
+    return { index, text, weight: weights[index], bytes: Buffer.byteLength(text) }
+  }).filter((part) => part.bytes > 0)
+  const output = []
+  let remaining = Math.max(0, Math.floor(maxBytes) - Math.max(0, parts.length - 1))
+  let weight = parts.reduce((sum, part) => sum + part.weight, 0)
+  // 先满足每单位权重需求最小的类别，剩余预算按其余权重重新分配。
+  parts.sort((a, b) => a.bytes / a.weight - b.bytes / b.weight)
+  for (const part of parts) {
+    const budget = Math.floor(remaining * part.weight / weight)
+    const fits = part.bytes <= budget
+    const value = fits ? part.text : truncateUtf8(part.text, budget)
+    output[part.index] = value
+    remaining -= fits ? part.bytes : Buffer.byteLength(value)
+    weight -= part.weight
+  }
+  return output.filter(Boolean).join('\n')
 }
 
 /**
  * 派生标题。
  *
- * 选材顺序：先找"描述当下"的小节（见 CURRENT_SECTION_PATTERNS），取该节第一句散文；
- * 都没有时退回全文第一句散文 —— 那是给没有小节结构的总结留的旧行为。
+ * 选材顺序：总体目标、主要成果、当前工作、下一步、待办，最后回到全文第一句散文。
  *
  * @param blocks - 总结的 ContentBlock[]
  * @param options.maxLength - 标题上限（默认 32 字符）
@@ -184,8 +261,10 @@ export function deriveTitle(blocks, options = {}) {
   const minLength = Number.isFinite(options.minLength) && options.minLength >= 0 ? Math.floor(options.minLength) : 4
   const text = textBlocksToPlainText(blocks)
   if (text === '') return null
-  const candidates = []
-  let section = null
+  let best = null
+  let bestPriority = Infinity
+  let priority = SECTION_PATTERNS.length
+  const sections = []
   let inFence = false
   for (const raw of text.split(/\r?\n/)) {
     if (/^\s*```/.test(raw)) {
@@ -195,21 +274,26 @@ export function deriveTitle(blocks, options = {}) {
     if (inFence) continue
     const heading = sectionHeading(raw)
     if (heading !== null) {
-      section = heading
+      const level = raw.match(/^#+/)[0].length
+      while (sections.length > 0 && sections[sections.length - 1].level >= level) sections.pop()
+      // 子节沿用最外层已识别的主题，同一优先级只取第一句。
+      const parent = sections.at(-1)
+      priority = parent?.priority ?? SECTION_PATTERNS.length
+      if (priority === SECTION_PATTERNS.length) {
+        const rank = SECTION_PATTERNS.findIndex((pattern) => pattern.test(heading))
+        if (rank >= 0) priority = rank
+      }
+      sections.push({ level, priority })
       continue
     }
-    const line = cleanLine(raw)
-    if (line.length < minLength) continue
-    if (!isProseLine(line)) continue
-    const quoted = firstQuotedSpan(line, minLength)
-    const candidate = quoted === '' ? stripLabelPrefix(line) : quoted
-    if (candidate.length < minLength) continue
-    candidates.push({ section, candidate })
+    if (priority >= bestPriority) continue
+    const candidate = titleCandidate(raw, minLength)
+    if (candidate === null) continue
+    const title = truncateTitle(candidate, maxLength)
+    if (options.languageHint !== undefined && !matchesTitleLanguage(title, options.languageHint)) continue
+    if (priority === 0) return title
+    best = title
+    bestPriority = priority
   }
-  if (candidates.length === 0) return null
-  for (const pattern of CURRENT_SECTION_PATTERNS) {
-    const hit = candidates.find((item) => item.section !== null && pattern.test(item.section))
-    if (hit !== undefined) return truncateTitle(hit.candidate, maxLength)
-  }
-  return truncateTitle(candidates[0].candidate, maxLength)
+  return best
 }
